@@ -10,6 +10,9 @@
 //   own caching cannot hold it back; the kept page when there is no network, or none within a
 //   few seconds.
 // - Every other kept file: the kept copy first. Their names change when their contents do.
+// - A request for part of a kept file (how a browser asks for music) is answered with that part
+//   of the kept copy, so the music plays with no connection too. Until the file is kept, the
+//   network answers the part as it was asked, and nothing is kept of it.
 // - Requests to any other origin (the game server) are never touched and never kept.
 // - A new build installs beside the old one. It takes over as soon as a page that is running
 //   that build says so (src/pwa/register.ts), which is the first visit after it is put up, or
@@ -90,6 +93,25 @@ async function file(event, name, url) {
   return response;
 }
 
+// Part of a kept file, as the "range" of the request asks: "bytes=0-", "bytes=100-199", "bytes=-500".
+// Music is asked for this way. A range that cannot be read gets the whole file, which is allowed.
+async function part(request, name, url) {
+  const cache = await caches.open(name);
+  const kept = await cache.match(url);
+  if (!kept) return fetch(request); // not kept yet: the network answers the part itself
+  const asked = /^bytes=(\d*)-(\d*)$/.exec((request.headers.get("range") ?? "").trim());
+  if (!asked || (asked[1] === "" && asked[2] === "")) return kept;
+  const all = await kept.blob();
+  const size = all.size;
+  const start = asked[1] === "" ? Math.max(0, size - Number(asked[2])) : Number(asked[1]);
+  const end = asked[1] === "" || asked[2] === "" ? size - 1 : Math.min(Number(asked[2]), size - 1);
+  if (start >= size || start > end) return new Response(null, { status: 416, statusText: "Range Not Satisfiable", headers: { "Content-Range": `bytes */${size}` } });
+  const type = kept.headers.get("Content-Type") ?? all.type;
+  const headers = { "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(end - start + 1), "Accept-Ranges": "bytes" };
+  if (type) headers["Content-Type"] = type;
+  return new Response(all.slice(start, end + 1, type), { status: 206, statusText: "Partial Content", headers });
+}
+
 // The rest of the large pictures, one at a time, the ones the page has already shown first.
 async function fill(first) {
   const cache = await caches.open(LATER);
@@ -120,10 +142,15 @@ self.addEventListener("message", (event) => {
 });
 self.addEventListener("fetch", (event) => {
   const request = event.request;
-  if (request.method !== "GET" || request.headers.has("range")) return;
+  if (request.method !== "GET") return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return; // another origin: not ours to answer or to keep
   const plainUrl = url.origin + url.pathname;
+  if (request.headers.has("range")) {
+    if (core.has(plainUrl)) event.respondWith(part(request, CORE, plainUrl));
+    else if (later.has(plainUrl)) event.respondWith(part(request, LATER, plainUrl));
+    return;
+  }
   if (request.mode === "navigate") {
     if (plainUrl === PAGE || plainUrl === at("index.html")) event.respondWith(page(request));
     return;
